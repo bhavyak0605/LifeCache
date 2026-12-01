@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # LifeCache
 
 **AI-Powered Personal Memory & Event Reconstruction System**
@@ -106,3 +107,6 @@ ollama serve
 - [x] Phase 5: AI assistant
 - [x] Phase 6: Flutter UI
 - [x] Phase 7: Integration, optimization, and documentation
+=======
+# LifeCache
+>>>>>>> 785dcf52335a13f2efaeedc3bc55dbcd490523b6
