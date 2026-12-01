@@ -1,0 +1,14 @@
+# Lightweight CPU-compatible AI & ML dependencies for LifeCache
+# Install after requirements.txt: pip install -r ai-requirements.txt
+
+sentence-transformers>=3.1.0
+transformers>=4.44.0
+open-clip-torch>=2.26.1
+torch>=2.3.0
+torchvision>=0.18.0
+opencv-python>=4.10.0
+# Primary OCR (install rapidocr-onnxruntime as fast CPU fallback on Python 3.13 if paddleocr wheels are unavailable)
+paddleocr>=2.9.1
+rapidocr-onnxruntime>=1.4.0
+# Optional speech-to-text (CPU INT8)
+faster-whisper>=1.0.3
