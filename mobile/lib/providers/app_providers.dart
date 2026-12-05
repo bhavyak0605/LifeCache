@@ -43,14 +43,14 @@ class AppSettingsState {
 
 class SettingsNotifier extends StateNotifier<AppSettingsState> {
   SettingsNotifier()
-    : super(
-        AppSettingsState(
-          baseUrl: ApiConstants.defaultBaseUrl,
-          userId: 'local-demo-user',
-          themeMode: ThemeMode.system,
-          onboardingComplete: false,
-        ),
-      ) {
+      : super(
+          AppSettingsState(
+            baseUrl: ApiConstants.defaultBaseUrl,
+            userId: 'local-demo-user',
+            themeMode: ThemeMode.system,
+            onboardingComplete: false,
+          ),
+        ) {
     _load();
   }
 
@@ -61,8 +61,7 @@ class SettingsNotifier extends StateNotifier<AppSettingsState> {
 
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
-    final savedUrl =
-        prefs.getString(_kBaseUrlKey) ?? ApiConstants.defaultBaseUrl;
+    final savedUrl = prefs.getString(_kBaseUrlKey) ?? ApiConstants.defaultBaseUrl;
     final savedUser = prefs.getString(_kUserIdKey) ?? 'local-demo-user';
     final savedThemeIdx = prefs.getInt(_kThemeModeKey) ?? 0;
     final onboarded = prefs.getBool(_kOnboardingKey) ?? false;
@@ -104,10 +103,9 @@ class SettingsNotifier extends StateNotifier<AppSettingsState> {
   }
 }
 
-final settingsProvider =
-    StateNotifierProvider<SettingsNotifier, AppSettingsState>((ref) {
-      return SettingsNotifier();
-    });
+final settingsProvider = StateNotifierProvider<SettingsNotifier, AppSettingsState>((ref) {
+  return SettingsNotifier();
+});
 
 final apiClientProvider = Provider<ApiClient>((ref) {
   final settings = ref.watch(settingsProvider);
@@ -130,9 +128,7 @@ class MemoriesNotifier extends AsyncNotifier<List<MemoryModel>> {
 
   Future<void> refresh() async {
     state = const AsyncLoading();
-    state = await AsyncValue.guard(
-      () => ref.read(apiServiceProvider).fetchMemories(),
-    );
+    state = await AsyncValue.guard(() => ref.read(apiServiceProvider).fetchMemories());
   }
 
   Future<void> deleteMemory(String id) async {
@@ -154,10 +150,9 @@ class MemoriesNotifier extends AsyncNotifier<List<MemoryModel>> {
   }
 }
 
-final memoriesProvider =
-    AsyncNotifierProvider<MemoriesNotifier, List<MemoryModel>>(
-      MemoriesNotifier.new,
-    );
+final memoriesProvider = AsyncNotifierProvider<MemoriesNotifier, List<MemoryModel>>(
+  MemoriesNotifier.new,
+);
 
 class EventsNotifier extends AsyncNotifier<List<EventModel>> {
   @override
@@ -167,17 +162,13 @@ class EventsNotifier extends AsyncNotifier<List<EventModel>> {
 
   Future<void> refresh() async {
     state = const AsyncLoading();
-    state = await AsyncValue.guard(
-      () => ref.read(apiServiceProvider).fetchEvents(),
-    );
+    state = await AsyncValue.guard(() => ref.read(apiServiceProvider).fetchEvents());
   }
 
   Future<void> reconstruct({bool forceRebuild = false}) async {
     state = const AsyncLoading();
     state = await AsyncValue.guard(
-      () => ref
-          .read(apiServiceProvider)
-          .reconstructEvents(forceRebuild: forceRebuild),
+      () => ref.read(apiServiceProvider).reconstructEvents(forceRebuild: forceRebuild),
     );
     await ref.read(memoriesProvider.notifier).refresh();
   }
@@ -216,7 +207,10 @@ class AssistantNotifier extends StateNotifier<List<AssistantTurn>> {
     final trimmed = question.trim();
     if (trimmed.isEmpty) return;
 
-    state = [...state, AssistantTurn(question: trimmed, isLoading: true)];
+    state = [
+      ...state,
+      AssistantTurn(question: trimmed, isLoading: true),
+    ];
     final targetIndex = state.length - 1;
 
     try {
@@ -239,7 +233,6 @@ class AssistantNotifier extends StateNotifier<List<AssistantTurn>> {
   }
 }
 
-final assistantProvider =
-    StateNotifierProvider<AssistantNotifier, List<AssistantTurn>>((ref) {
-      return AssistantNotifier(ref);
-    });
+final assistantProvider = StateNotifierProvider<AssistantNotifier, List<AssistantTurn>>((ref) {
+  return AssistantNotifier(ref);
+});

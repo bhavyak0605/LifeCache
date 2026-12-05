@@ -24,17 +24,14 @@ class LifeCacheApiService {
     final response = await _client.dio.get<Map<String, dynamic>>(
       ApiConstants.memories,
       queryParameters: {
-        if (sourceType != null && sourceType.isNotEmpty)
-          'source_type': sourceType,
+        if (sourceType != null && sourceType.isNotEmpty) 'source_type': sourceType,
         if (processingStatus != null && processingStatus.isNotEmpty)
           'processing_status': processingStatus,
         'limit': 200,
       },
     );
     final items = (response.data?['items'] as List<dynamic>?) ?? const [];
-    return items
-        .map((e) => MemoryModel.fromJson(e as Map<String, dynamic>))
-        .toList();
+    return items.map((e) => MemoryModel.fromJson(e as Map<String, dynamic>)).toList();
   }
 
   /// Real total number of stored memories (the list endpoint is capped at 200 items).
@@ -124,8 +121,7 @@ class LifeCacheApiService {
       data: {
         'title': title,
         'content': content,
-        if (capturedAt != null)
-          'captured_at': capturedAt.toUtc().toIso8601String(),
+        if (capturedAt != null) 'captured_at': capturedAt.toUtc().toIso8601String(),
       },
     );
     return MemoryModel.fromJson(response.data!);
@@ -143,20 +139,14 @@ class LifeCacheApiService {
   }
 
   Future<int> deleteAllMemories() async {
-    final response = await _client.dio.delete<Map<String, dynamic>>(
-      ApiConstants.memories,
-    );
+    final response = await _client.dio.delete<Map<String, dynamic>>(ApiConstants.memories);
     return (response.data?['deleted_memories'] as num?)?.toInt() ?? 0;
   }
 
   Future<List<EventModel>> fetchEvents() async {
-    final response = await _client.dio.get<Map<String, dynamic>>(
-      ApiConstants.events,
-    );
+    final response = await _client.dio.get<Map<String, dynamic>>(ApiConstants.events);
     final items = (response.data?['items'] as List<dynamic>?) ?? const [];
-    return items
-        .map((e) => EventModel.fromJson(e as Map<String, dynamic>))
-        .toList();
+    return items.map((e) => EventModel.fromJson(e as Map<String, dynamic>)).toList();
   }
 
   Future<EventModel> fetchEvent(String eventId) async {
@@ -166,17 +156,13 @@ class LifeCacheApiService {
     return EventModel.fromJson(response.data!);
   }
 
-  Future<List<EventModel>> reconstructEvents({
-    bool forceRebuild = false,
-  }) async {
+  Future<List<EventModel>> reconstructEvents({bool forceRebuild = false}) async {
     final response = await _client.dio.post<Map<String, dynamic>>(
       ApiConstants.eventsReconstruct,
       data: {'force_rebuild': forceRebuild},
     );
     final events = (response.data?['events'] as List<dynamic>?) ?? const [];
-    return events
-        .map((e) => EventModel.fromJson(e as Map<String, dynamic>))
-        .toList();
+    return events.map((e) => EventModel.fromJson(e as Map<String, dynamic>)).toList();
   }
 
   Future<EventModel> updateEvent(
@@ -194,8 +180,7 @@ class LifeCacheApiService {
         'title': ?title,
         'summary': ?summary,
         'location': ?location,
-        if (startTime != null)
-          'start_time': startTime.toUtc().toIso8601String(),
+        if (startTime != null) 'start_time': startTime.toUtc().toIso8601String(),
         if (endTime != null) 'end_time': endTime.toUtc().toIso8601String(),
         'memory_ids': ?memoryIds,
       },
@@ -227,13 +212,10 @@ class LifeCacheApiService {
       '${ApiConstants.events}/$eventId/split',
       data: {
         'memory_ids': memoryIds,
-        if (newTitle != null && newTitle.trim().isNotEmpty)
-          'new_title': newTitle.trim(),
+        if (newTitle != null && newTitle.trim().isNotEmpty) 'new_title': newTitle.trim(),
       },
     );
-    return EventModel.fromJson(
-      response.data?['new_event'] as Map<String, dynamic>,
-    );
+    return EventModel.fromJson(response.data?['new_event'] as Map<String, dynamic>);
   }
 
   Future<AssistantAnswerModel> askAssistant(String question) async {

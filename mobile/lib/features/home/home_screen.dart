@@ -37,9 +37,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       await ref.read(eventsProvider.notifier).seedDemo();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Loaded sample memories and reconstructed events.'),
-          ),
+          const SnackBar(content: Text('Loaded sample memories and reconstructed events.')),
         );
       }
     } catch (e) {
@@ -62,9 +60,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final healthAsync = ref.watch(healthStatusProvider);
 
     final memCount =
-        ref.watch(memoryCountProvider).valueOrNull ??
-        memoriesAsync.valueOrNull?.length ??
-        0;
+        ref.watch(memoryCountProvider).valueOrNull ?? memoriesAsync.valueOrNull?.length ?? 0;
     final eventCount = eventsAsync.valueOrNull?.length ?? 0;
 
     return Scaffold(
@@ -194,16 +190,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     children: [
                       Text(
                         'Try LifeCache with Sample Data',
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
+                        style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                       ),
                       const SizedBox(height: 6),
                       Text(
                         'Import the synthetic hackathon dataset (event photos, registration screenshot, schedule PDF, organizer note, and restaurant photo) through the real AI pipeline.',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
+                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                       ),
                       const SizedBox(height: 12),
                       FilledButton.tonalIcon(
@@ -212,16 +204,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                             ? const SizedBox(
                                 width: 16,
                                 height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
+                                child: CircularProgressIndicator(strokeWidth: 2),
                               )
                             : const Icon(Icons.science_outlined),
-                        label: Text(
-                          _seeding
-                              ? 'Processing Sample Dataset...'
-                              : 'Load Sample Dataset',
-                        ),
+                        label: Text(_seeding ? 'Processing Sample Dataset...' : 'Load Sample Dataset'),
                       ),
                     ],
                   ),
@@ -265,8 +251,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
               ),
               error: (err, _) => _ErrorCard(
-                error:
-                    'Unable to load events. Check Settings -> Server URL.\n$err',
+                error: 'Unable to load events. Check Settings -> Server URL.\n$err',
                 onRetry: () => ref.read(eventsProvider.notifier).refresh(),
               ),
             ),
@@ -281,8 +266,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               data: (memories) {
                 if (memories.isEmpty) {
                   return _EmptyCard(
-                    message:
-                        'No memories imported yet. Tap Import Memories above to begin.',
+                    message: 'No memories imported yet. Tap Import Memories above to begin.',
                   );
                 }
                 return Column(
@@ -338,11 +322,7 @@ class _StatusPill extends StatelessWidget {
           const SizedBox(width: 6),
           Text(
             label,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: color,
-            ),
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: color),
           ),
         ],
       ),
@@ -384,15 +364,15 @@ class _MetricTile extends StatelessWidget {
               children: [
                 Text(
                   value,
-                  style: Theme.of(
-                    context,
-                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
                 ),
                 Text(
                   label,
                   style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
+                        color: scheme.onSurfaceVariant,
+                      ),
                 ),
               ],
             ),
@@ -421,9 +401,7 @@ class _SectionHeader extends StatelessWidget {
       children: [
         Text(
           title,
-          style: Theme.of(
-            context,
-          ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+          style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
         ),
         TextButton(onPressed: onAction, child: Text(actionLabel)),
       ],
@@ -444,8 +422,8 @@ class _EmptyCard extends StatelessWidget {
         child: Text(
           message,
           style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
         ),
       ),
     );
@@ -481,6 +459,7 @@ class _ErrorCard extends StatelessWidget {
   }
 }
 
+
 /// Shows gallery-scan status: start, live progress, result, or what to fix.
 class _ScanCard extends ConsumerWidget {
   const _ScanCard();
@@ -503,20 +482,14 @@ class _ScanCard extends ConsumerWidget {
         body = scan.total == 0
             ? 'Looking for photos...'
             : 'Scanned ${scan.done} of ${scan.total} - ${scan.uploaded} added, ${scan.skipped} already in LifeCache'
-                  '${scan.failed > 0 ? ', ${scan.failed} failed' : ''}.';
+                '${scan.failed > 0 ? ', ${scan.failed} failed' : ''}.';
         progress = LinearProgressIndicator(value: scan.fraction);
-        action = TextButton(
-          onPressed: notifier.cancel,
-          child: const Text('Stop'),
-        );
+        action = TextButton(onPressed: notifier.cancel, child: const Text('Stop'));
         break;
       case ScanPhase.done:
       case ScanPhase.cancelled:
-        title = scan.phase == ScanPhase.done
-            ? 'Gallery scan finished'
-            : 'Gallery scan stopped';
-        body =
-            '${scan.uploaded} new photo(s) added, ${scan.skipped} already in LifeCache'
+        title = scan.phase == ScanPhase.done ? 'Gallery scan finished' : 'Gallery scan stopped';
+        body = '${scan.uploaded} new photo(s) added, ${scan.skipped} already in LifeCache'
             '${scan.failed > 0 ? ', ${scan.failed} could not be processed (they will be retried next scan)' : ''}.';
         action = TextButton(
           onPressed: () => notifier.enableAndStart(),
@@ -525,8 +498,7 @@ class _ScanCard extends ConsumerWidget {
         break;
       case ScanPhase.permissionDenied:
         title = 'Photo access needed';
-        body =
-            'Allow photo access so LifeCache can build your timeline automatically.';
+        body = 'Allow photo access so LifeCache can build your timeline automatically.';
         action = Wrap(
           spacing: 8,
           children: [
@@ -534,17 +506,13 @@ class _ScanCard extends ConsumerWidget {
               onPressed: () => notifier.enableAndStart(),
               child: const Text('Allow access'),
             ),
-            TextButton(
-              onPressed: openAppSettings,
-              child: const Text('Open settings'),
-            ),
+            TextButton(onPressed: openAppSettings, child: const Text('Open settings')),
           ],
         );
         break;
       case ScanPhase.offline:
         title = 'Cannot reach LifeCache server';
-        body =
-            'Check that the backend is running and the Backend URL in Settings is correct.';
+        body = 'Check that the backend is running and the Backend URL in Settings is correct.';
         action = TextButton(
           onPressed: () => notifier.enableAndStart(),
           child: const Text('Retry'),
@@ -560,8 +528,7 @@ class _ScanCard extends ConsumerWidget {
         break;
       case ScanPhase.idle:
         title = 'Build your timeline automatically';
-        body =
-            'LifeCache reads the photos you allow (with their time and location) and groups them into events. No manual upload needed.';
+        body = 'LifeCache reads the photos you allow (with their time and location) and groups them into events. No manual upload needed.';
         action = FilledButton.tonalIcon(
           onPressed: () => notifier.enableAndStart(),
           icon: const Icon(Icons.photo_library_outlined),
@@ -578,9 +545,7 @@ class _ScanCard extends ConsumerWidget {
           children: [
             Text(
               title,
-              style: theme.textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
+              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 6),
             Text(
@@ -590,8 +555,14 @@ class _ScanCard extends ConsumerWidget {
                 height: 1.4,
               ),
             ),
-            if (progress != null) ...[const SizedBox(height: 12), progress],
-            ...[const SizedBox(height: 10), action],
+            if (progress != null) ...[
+              const SizedBox(height: 12),
+              progress,
+            ],
+            if (action != null) ...[
+              const SizedBox(height: 10),
+              action,
+            ],
           ],
         ),
       ),
