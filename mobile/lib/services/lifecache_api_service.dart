@@ -43,6 +43,17 @@ class LifeCacheApiService {
     return (response.data?['total'] as num?)?.toInt() ?? 0;
   }
 
+  /// Asks the server which of these gallery asset ids it really has stored right now.
+  /// Throws if the server is an older version without this endpoint.
+  Future<Set<String>> fetchKnownAssets(List<String> assetIds) async {
+    final response = await _client.dio.post<Map<String, dynamic>>(
+      '${ApiConstants.memories}/known-assets',
+      data: {'asset_ids': assetIds},
+    );
+    final known = (response.data?['known'] as List<dynamic>?) ?? const [];
+    return known.map((e) => e.toString()).toSet();
+  }
+
   /// Uploads one gallery photo (already downscaled) together with the device-reported
   /// capture time and GPS. The server only uses those when the file has no EXIF of its own,
   /// and uses [assetId] to skip photos it already has.
@@ -71,8 +82,10 @@ class LifeCacheApiService {
       ),
     );
     final results = (response.data?['results'] as List<dynamic>?) ?? const [];
-    if (results.isEmpty) return false;
-    return (results.first as Map<String, dynamic>)['status'] == 'completed';
+    if (results.isEmpty) throw Exception('Server returned no result for the upload.');
+    final first = results.first as Map<String, dynamic>;
+    if (first['status'] == 'completed') return true;
+    throw Exception((first['error'] ?? 'Server could not process this photo.').toString());
   }
 
   Future<MemoryModel> fetchMemory(String memoryId) async {

@@ -13,6 +13,8 @@ class ScanProgress {
     required this.uploaded,
     required this.skipped,
     required this.failed,
+    this.lastError,
+    this.limitedAccess = false,
   });
 
   final int done;
@@ -20,10 +22,15 @@ class ScanProgress {
   final int uploaded;
   final int skipped;
   final int failed;
+  final String? lastError;
+
+  /// True when Android only exposed "selected photos", not the whole gallery.
+  final bool limitedAccess;
 }
 
 /// Reads the phone gallery (only what the user granted access to) and sends each photo to
-/// the LifeCache backend. Photos already uploaded are skipped, so re-scans are cheap.
+/// the LifeCache backend. The SERVER decides which photos it already has, so a rescan always
+/// repairs gaps (for example after the server data was cleared).
 class GalleryScanner {
   GalleryScanner(this._api);
 
@@ -53,11 +60,6 @@ class GalleryScanner {
     await prefs.setBool(_enabledKey, enabled);
   }
 
-  static Future<void> clearUploadedHistory() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_uploadedKey);
-  }
-
   String _uploadName(String? title, String id) {
     final base = (title == null || title.trim().isEmpty) ? 'photo_$id' : title.trim();
     final dot = base.lastIndexOf('.');
@@ -67,23 +69,29 @@ class GalleryScanner {
     return '$safe.jpg';
   }
 
-  /// Scans newest-first. [isCancelled] is polled between photos.
+  /// Scans newest-first. By default the WHOLE gallery is covered; pass [daysBack] to limit it.
+  /// [isCancelled] is polled between photos.
   Future<ScanProgress> scan({
     required void Function(ScanProgress) onProgress,
     bool Function()? isCancelled,
-    int daysBack = 365,
+    int? daysBack,
     void Function(int uploadedSoFar)? onBatchUploaded,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final doneIds = (prefs.getStringList(_uploadedKey) ?? const <String>[]).toSet();
+    final localDone = (prefs.getStringList(_uploadedKey) ?? const <String>[]).toSet();
+    final permission = await PhotoManager.requestPermissionExtend();
+    final limited = permission == PermissionState.limited;
 
-    final filter = FilterOptionGroup(
-      createTimeCond: DateTimeCond(
-        min: DateTime.now().subtract(Duration(days: daysBack)),
-        max: DateTime.now().add(const Duration(days: 1)),
-      ),
-      orders: [const OrderOption(type: OrderOptionType.createDate, asc: false)],
-    );
+    const newestFirst = [OrderOption(type: OrderOptionType.createDate, asc: false)];
+    final filter = daysBack == null
+        ? FilterOptionGroup(orders: newestFirst)
+        : FilterOptionGroup(
+            createTimeCond: DateTimeCond(
+              min: DateTime.now().subtract(Duration(days: daysBack)),
+              max: DateTime.now().add(const Duration(days: 1)),
+            ),
+            orders: newestFirst,
+          );
 
     final albums = await PhotoManager.getAssetPathList(
       type: RequestType.image,
@@ -91,7 +99,14 @@ class GalleryScanner {
       filterOption: filter,
     );
     if (albums.isEmpty) {
-      const empty = ScanProgress(done: 0, total: 0, uploaded: 0, skipped: 0, failed: 0);
+      final empty = ScanProgress(
+        done: 0,
+        total: 0,
+        uploaded: 0,
+        skipped: 0,
+        failed: 0,
+        limitedAccess: limited,
+      );
       onProgress(empty);
       return empty;
     }
@@ -103,6 +118,7 @@ class GalleryScanner {
     var skipped = 0;
     var failed = 0;
     var sinceSave = 0;
+    String? lastError;
 
     ScanProgress snapshot() => ScanProgress(
           done: processed,
@@ -110,10 +126,12 @@ class GalleryScanner {
           uploaded: uploaded,
           skipped: skipped,
           failed: failed,
+          lastError: lastError,
+          limitedAccess: limited,
         );
 
     Future<void> persist() async {
-      await prefs.setStringList(_uploadedKey, doneIds.toList());
+      await prefs.setStringList(_uploadedKey, localDone.toList());
       sinceSave = 0;
     }
 
@@ -122,12 +140,24 @@ class GalleryScanner {
     pages:
     for (var page = 0; page * _pageSize < total; page++) {
       final assets = await album.getAssetListPaged(page: page, size: _pageSize);
+      if (assets.isEmpty) break;
+
+      // The server is the source of truth for what is already stored. Only if it cannot answer
+      // (older backend) do we fall back to this phone's own memory of past uploads.
+      Set<String> known;
+      try {
+        known = await _api.fetchKnownAssets(assets.map((a) => a.id).toList());
+      } catch (_) {
+        known = assets.map((a) => a.id).where(localDone.contains).toSet();
+      }
+
       for (final asset in assets) {
         if (isCancelled?.call() ?? false) break pages;
         processed++;
 
-        if (doneIds.contains(asset.id)) {
+        if (known.contains(asset.id)) {
           skipped++;
+          localDone.add(asset.id);
           onProgress(snapshot());
           continue;
         }
@@ -138,34 +168,39 @@ class GalleryScanner {
             const ThumbnailSize(_maxEdge, _maxEdge),
             quality: 85,
           );
-          if (bytes != null) {
-            final title = await asset.titleAsync;
-            final latLng = await asset.latlngAsync();
-            final lat = latLng?.latitude;
-            final lng = latLng?.longitude;
-            final hasGps = lat != null && lng != null && !(lat == 0 && lng == 0);
+          if (bytes == null) {
+            throw Exception('Could not read this photo from the gallery.');
+          }
+          final title = await asset.titleAsync;
+          final latLng = await asset.latlngAsync();
+          final lat = latLng?.latitude;
+          final lng = latLng?.longitude;
+          final hasGps = lat != null && lng != null && !(lat == 0 && lng == 0);
 
-            for (var attempt = 0; attempt < 2 && !ok; attempt++) {
-              try {
-                ok = await _api.uploadGalleryPhoto(
-                  bytes: bytes,
-                  fileName: _uploadName(title, asset.id),
-                  assetId: asset.id,
-                  takenAt: asset.createDateTime,
-                  latitude: hasGps ? lat : null,
-                  longitude: hasGps ? lng : null,
-                );
-              } catch (_) {
-                if (attempt == 1) rethrow;
-              }
+          Object? attemptError;
+          for (var attempt = 0; attempt < 2 && !ok; attempt++) {
+            try {
+              ok = await _api.uploadGalleryPhoto(
+                bytes: bytes,
+                fileName: _uploadName(title, asset.id),
+                assetId: asset.id,
+                takenAt: asset.createDateTime,
+                latitude: hasGps ? lat : null,
+                longitude: hasGps ? lng : null,
+              );
+            } catch (e) {
+              attemptError = e;
             }
           }
-        } catch (_) {
+          if (!ok && attemptError != null) throw attemptError;
+        } catch (e) {
           ok = false;
+          final text = e.toString().replaceFirst('Exception: ', '');
+          lastError = text.length > 160 ? '${text.substring(0, 160)}...' : text;
         }
 
         if (ok) {
-          doneIds.add(asset.id);
+          localDone.add(asset.id);
           uploaded++;
           sinceSave++;
           if (sinceSave >= 10) {

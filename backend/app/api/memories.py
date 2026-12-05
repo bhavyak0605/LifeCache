@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy import desc
 from sqlalchemy.orm import Session, joinedload
 
@@ -16,7 +17,7 @@ from app.schemas.memory import (
     MemoryUploadResponse,
     NoteCreateRequest,
 )
-from app.services.ingestion_service import IngestionService, serialize_memory
+from app.services.ingestion_service import IngestionService, known_asset_ids, serialize_memory
 from app.services.storage_service import StorageService
 from app.utils.auth import get_current_user_id
 
@@ -38,6 +39,12 @@ async def upload_memories(
     files: list[UploadFile] = File(...),
     captured_at: Optional[datetime] = Form(default=None),
     note_text: Optional[str] = Form(default=None),
+    # Sent by the automatic gallery scan. Used only when the file itself has no EXIF time/GPS,
+    # and asset_id lets the server skip photos it already has.
+    asset_id: Optional[str] = Form(default=None, max_length=200),
+    device_captured_at: Optional[datetime] = Form(default=None),
+    device_latitude: Optional[float] = Form(default=None, ge=-90.0, le=90.0),
+    device_longitude: Optional[float] = Form(default=None, ge=-180.0, le=180.0),
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
@@ -62,6 +69,10 @@ async def upload_memories(
             override_captured_at=captured_at,
             note_text=note_text,
             ai_processor=ai_processor,
+            asset_id=asset_id,
+            device_captured_at=device_captured_at,
+            device_latitude=device_latitude,
+            device_longitude=device_longitude,
         )
         results.append(item_result)
 
@@ -73,6 +84,21 @@ async def upload_memories(
         failed=failed,
         results=results,
     )
+
+
+class KnownAssetsRequest(BaseModel):
+    asset_ids: list[str] = Field(default_factory=list)
+
+
+@router.post("/known-assets")
+def check_known_assets(
+    payload: KnownAssetsRequest,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Tell the phone which gallery photos the server already has (server is the source of truth)."""
+    ids = [a for a in payload.asset_ids[:1000] if a and len(a) <= 200]
+    return {"known": known_asset_ids(db, user_id, ids)}
 
 
 @router.post("/note", response_model=MemoryResponse, status_code=status.HTTP_201_CREATED)

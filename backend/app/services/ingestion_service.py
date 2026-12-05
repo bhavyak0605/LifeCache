@@ -1,6 +1,7 @@
 """Memory ingestion pipeline: validation, private storage, metadata extraction, and AI dispatch."""
 
 from datetime import datetime, timezone
+import hashlib
 import logging
 import uuid
 
@@ -20,6 +21,45 @@ from app.services.storage_service import StorageService
 from app.utils.file_security import FileValidationError, validate_upload_file
 
 logger = logging.getLogger("lifecache.ingestion")
+
+# Per-user index of already-ingested items: {"asset:<gallery id>" | "sha:<sha256>": memory_id}.
+# Built lazily with one query, then kept up to date, so automatic gallery scans can skip
+# duplicates without re-querying the whole table for every upload.
+_DEDUPE_INDEX: dict[str, dict[str, str]] = {}
+
+
+def _dedupe_index(db: Session, user_id: str) -> dict[str, str]:
+    index = _DEDUPE_INDEX.get(user_id)
+    if index is None:
+        index = {}
+        rows = (
+            db.query(Memory.id, Memory.metadata_json)
+            .filter(Memory.user_id == user_id, Memory.processing_status == "completed")
+            .all()
+        )
+        for memory_id, meta in rows:
+            meta = meta or {}
+            if meta.get("asset_id"):
+                index[f"asset:{meta['asset_id']}"] = memory_id
+            if meta.get("sha256"):
+                index[f"sha:{meta['sha256']}"] = memory_id
+        _DEDUPE_INDEX[user_id] = index
+    return index
+
+
+def _forget_dedupe_index(user_id: str) -> None:
+    _DEDUPE_INDEX.pop(user_id, None)
+
+
+def known_asset_ids(db: Session, user_id: str, asset_ids: list[str]) -> list[str]:
+    """Which of these gallery asset ids are really stored on the server right now.
+
+    The index is rebuilt from the database on every call, so this stays correct even if
+    memories were deleted or the database was reset since the phone last scanned.
+    """
+    _forget_dedupe_index(user_id)
+    index = _dedupe_index(db, user_id)
+    return [a for a in asset_ids if f"asset:{a}" in index]
 
 
 def serialize_memory(memory: Memory) -> MemoryResponse:
@@ -77,8 +117,17 @@ class IngestionService:
         override_captured_at: datetime | None = None,
         note_text: str | None = None,
         ai_processor=None,
+        asset_id: str | None = None,
+        device_captured_at: datetime | None = None,
+        device_latitude: float | None = None,
+        device_longitude: float | None = None,
     ) -> MemoryUploadItemResult:
-        """Validate, store, extract metadata, and run AI processing for one uploaded file."""
+        """Validate, store, extract metadata, and run AI processing for one uploaded file.
+
+        ``asset_id`` / ``device_*`` come from the automatic gallery scan: the asset id is used
+        to skip duplicates, and the device time/GPS are only used when the file itself
+        carries no EXIF time/GPS.
+        """
         try:
             validated = validate_upload_file(
                 filename=filename,
@@ -92,6 +141,20 @@ class IngestionService:
                 status="failed",
                 error=str(exc),
             )
+
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        index = _dedupe_index(db, user_id)
+        existing_id = (index.get(f"asset:{asset_id}") if asset_id else None) or index.get(f"sha:{sha256}")
+        if existing_id:
+            existing = db.query(Memory).filter(Memory.id == existing_id, Memory.user_id == user_id).first()
+            if existing is not None:
+                return MemoryUploadItemResult(
+                    file_name=existing.file_name,
+                    status="completed",
+                    memory=serialize_memory(existing),
+                )
+            index.pop(f"asset:{asset_id}", None)
+            index.pop(f"sha:{sha256}", None)
 
         memory_id = str(uuid.uuid4())
         object_key = self.storage.save_bytes(
@@ -117,14 +180,23 @@ class IngestionService:
         db.commit()
         db.refresh(memory)
 
-        return self._process_memory_record(
+        result = self._process_memory_record(
             db=db,
             memory=memory,
             raw_bytes=raw_bytes,
             category=validated.category,
             override_captured_at=override_captured_at,
             ai_processor=ai_processor,
+            fallback_captured_at=device_captured_at,
+            fallback_latitude=device_latitude,
+            fallback_longitude=device_longitude,
+            extra_meta={"asset_id": asset_id} if asset_id else None,
         )
+        if result.status == "completed":
+            index[f"sha:{sha256}"] = memory_id
+            if asset_id:
+                index[f"asset:{asset_id}"] = memory_id
+        return result
 
     def ingest_note(
         self,
@@ -176,6 +248,7 @@ class IngestionService:
             category="note",
             override_captured_at=memory.captured_at,
             ai_processor=ai_processor,
+            timestamp_source_hint="user_override" if payload.captured_at else "upload_time",
         )
         db.refresh(memory)
         return memory
@@ -209,6 +282,7 @@ class IngestionService:
             category=category,
             override_captured_at=memory.captured_at,
             ai_processor=ai_processor,
+            timestamp_source_hint=(memory.metadata_json or {}).get("timestamp_source"),
         )
         db.refresh(memory)
         return memory
@@ -221,6 +295,11 @@ class IngestionService:
         category: str,
         override_captured_at: datetime | None,
         ai_processor,
+        fallback_captured_at: datetime | None = None,
+        fallback_latitude: float | None = None,
+        fallback_longitude: float | None = None,
+        extra_meta: dict | None = None,
+        timestamp_source_hint: str | None = None,
     ) -> MemoryUploadItemResult:
         try:
             extracted = extract_file_metadata(
@@ -229,9 +308,21 @@ class IngestionService:
                 mime_type=memory.mime_type,
                 content=raw_bytes,
                 override_captured_at=override_captured_at,
+                fallback_captured_at=fallback_captured_at,
+                fallback_latitude=fallback_latitude,
+                fallback_longitude=fallback_longitude,
             )
             memory.source_type = extracted.source_type
-            memory.captured_at = extracted.captured_at or memory.captured_at or datetime.now(timezone.utc)
+            if extracted.captured_at is not None:
+                memory.captured_at = extracted.captured_at
+                ts_source = timestamp_source_hint or extracted.metadata.get("timestamp_source")
+            elif memory.captured_at is not None:
+                ts_source = timestamp_source_hint or (memory.metadata_json or {}).get("timestamp_source")
+            else:
+                # No real capture time is known. Store the upload time but flag it, so it is
+                # never presented as evidence for a calendar date.
+                memory.captured_at = datetime.now(timezone.utc)
+                ts_source = "upload_time"
             if extracted.latitude is not None:
                 memory.latitude = extracted.latitude
             if extracted.longitude is not None:
@@ -243,6 +334,10 @@ class IngestionService:
 
             merged_meta = dict(memory.metadata_json or {})
             merged_meta.update(extracted.metadata)
+            if extra_meta:
+                merged_meta.update(extra_meta)
+            if ts_source:
+                merged_meta["timestamp_source"] = ts_source
             memory.metadata_json = merged_meta
 
             if ai_processor is not None:
@@ -274,6 +369,7 @@ class IngestionService:
         """Delete a memory record, its stored file, and any orphaned events."""
         linked_event_ids = [link.event_id for link in (memory.event_links or [])]
         object_key = memory.file_path
+        _forget_dedupe_index(memory.user_id)
         db.delete(memory)
         db.flush()
 
@@ -292,6 +388,7 @@ class IngestionService:
         memories = db.query(Memory).filter(Memory.user_id == user_id).all()
         count = len(memories)
         object_keys = [m.file_path for m in memories]
+        _forget_dedupe_index(user_id)
 
         db.query(Event).filter(Event.user_id == user_id).delete(synchronize_session=False)
         db.query(Memory).filter(Memory.user_id == user_id).delete(synchronize_session=False)

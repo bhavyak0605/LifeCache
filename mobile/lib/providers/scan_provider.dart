@@ -16,6 +16,7 @@ class ScanState {
     this.skipped = 0,
     this.failed = 0,
     this.message,
+    this.limitedAccess = false,
   });
 
   final ScanPhase phase;
@@ -25,6 +26,7 @@ class ScanState {
   final int skipped;
   final int failed;
   final String? message;
+  final bool limitedAccess;
 
   bool get isScanning => phase == ScanPhase.scanning;
   double? get fraction => total > 0 ? (done / total).clamp(0.0, 1.0) : null;
@@ -37,6 +39,7 @@ class ScanState {
     int? skipped,
     int? failed,
     String? message,
+    bool? limitedAccess,
   }) {
     return ScanState(
       phase: phase ?? this.phase,
@@ -46,6 +49,7 @@ class ScanState {
       skipped: skipped ?? this.skipped,
       failed: failed ?? this.failed,
       message: message,
+      limitedAccess: limitedAccess ?? this.limitedAccess,
     );
   }
 }
@@ -64,7 +68,7 @@ class ScanNotifier extends StateNotifier<ScanState> {
 
   /// Called from onboarding / the Home button: asks for permission, then scans.
   /// Returns false when photo access was not granted.
-  Future<bool> enableAndStart({int daysBack = 365}) async {
+  Future<bool> enableAndStart({int? daysBack}) async {
     final granted = await GalleryScanner.requestPermissions();
     if (!granted) {
       if (mounted) state = const ScanState(phase: ScanPhase.permissionDenied);
@@ -84,7 +88,7 @@ class ScanNotifier extends StateNotifier<ScanState> {
 
   void cancel() => _cancel = true;
 
-  Future<void> start({int daysBack = 365}) async {
+  Future<void> start({int? daysBack}) async {
     if (_running) return;
     _running = true;
     _cancel = false;
@@ -117,6 +121,8 @@ class ScanNotifier extends StateNotifier<ScanState> {
             uploaded: p.uploaded,
             skipped: p.skipped,
             failed: p.failed,
+            message: p.lastError,
+            limitedAccess: p.limitedAccess,
           );
         },
         onBatchUploaded: (_) => _ref.invalidate(memoryCountProvider),
@@ -140,6 +146,8 @@ class ScanNotifier extends StateNotifier<ScanState> {
           uploaded: result.uploaded,
           skipped: result.skipped,
           failed: result.failed,
+          message: result.lastError,
+          limitedAccess: result.limitedAccess,
         );
       }
     } catch (e) {

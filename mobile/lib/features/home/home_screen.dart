@@ -482,18 +482,27 @@ class _ScanCard extends ConsumerWidget {
         body = scan.total == 0
             ? 'Looking for photos...'
             : 'Scanned ${scan.done} of ${scan.total} - ${scan.uploaded} added, ${scan.skipped} already in LifeCache'
-                '${scan.failed > 0 ? ', ${scan.failed} failed' : ''}.';
+                '${scan.failed > 0 ? ', ${scan.failed} failed' : ''}. Keep the app open until it finishes.';
         progress = LinearProgressIndicator(value: scan.fraction);
         action = TextButton(onPressed: notifier.cancel, child: const Text('Stop'));
         break;
       case ScanPhase.done:
       case ScanPhase.cancelled:
         title = scan.phase == ScanPhase.done ? 'Gallery scan finished' : 'Gallery scan stopped';
-        body = '${scan.uploaded} new photo(s) added, ${scan.skipped} already in LifeCache'
-            '${scan.failed > 0 ? ', ${scan.failed} could not be processed (they will be retried next scan)' : ''}.';
-        action = TextButton(
-          onPressed: () => notifier.enableAndStart(),
-          child: const Text('Scan again'),
+        body = 'Looked at ${scan.done} photo(s): ${scan.uploaded} new, ${scan.skipped} already in LifeCache'
+            '${scan.failed > 0 ? ', ${scan.failed} failed' : ''}.'
+            '${scan.failed > 0 && scan.message != null ? '\nReason: ${scan.message}' : ''}'
+            '${scan.limitedAccess ? '\nAndroid only shared the photos you selected, not your whole gallery. Open settings and choose "Allow all" to include everything.' : ''}';
+        action = Wrap(
+          spacing: 8,
+          children: [
+            TextButton(
+              onPressed: () => notifier.enableAndStart(),
+              child: Text(scan.failed > 0 ? 'Retry failed' : 'Scan again'),
+            ),
+            if (scan.limitedAccess)
+              TextButton(onPressed: openAppSettings, child: const Text('Open settings')),
+          ],
         );
         break;
       case ScanPhase.permissionDenied:
