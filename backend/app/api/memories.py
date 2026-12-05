@@ -45,6 +45,7 @@ async def upload_memories(
     device_captured_at: Optional[datetime] = Form(default=None),
     device_latitude: Optional[float] = Form(default=None, ge=-90.0, le=90.0),
     device_longitude: Optional[float] = Form(default=None, ge=-180.0, le=180.0),
+    device_time_source: Optional[str] = Form(default=None, max_length=40),
     user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
@@ -73,6 +74,7 @@ async def upload_memories(
             device_captured_at=device_captured_at,
             device_latitude=device_latitude,
             device_longitude=device_longitude,
+            device_time_source=device_time_source,
         )
         results.append(item_result)
 
@@ -99,6 +101,25 @@ def check_known_assets(
     """Tell the phone which gallery photos the server already has (server is the source of truth)."""
     ids = [a for a in payload.asset_ids[:1000] if a and len(a) <= 200]
     return {"known": known_asset_ids(db, user_id, ids)}
+
+
+@router.delete("/failed", status_code=status.HTTP_200_OK)
+def delete_failed_memories(
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Remove memories whose processing failed (they hold no usable data). Defined before
+    the /{memory_id} routes so 'failed' is not mistaken for an id."""
+    failed = (
+        db.query(Memory)
+        .options(joinedload(Memory.event_links))
+        .filter(Memory.user_id == user_id, Memory.processing_status == "failed")
+        .all()
+    )
+    service = IngestionService()
+    for memory in failed:
+        service.delete_memory(db=db, memory=memory)
+    return {"status": "deleted_failed", "deleted_memories": len(failed)}
 
 
 @router.post("/note", response_model=MemoryResponse, status_code=status.HTTP_201_CREATED)

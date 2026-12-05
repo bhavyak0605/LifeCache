@@ -95,6 +95,7 @@ def _infer_timestamp_from_filename(filename: str) -> datetime | None:
     patterns = [
         r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[-_T]?(\d{2})(\d{2})(\d{2})",
         r"(20\d{2})[-_](\d{2})[-_](\d{2})",
+        r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)",
     ]
     for pattern in patterns:
         m = re.search(pattern, filename)
@@ -115,8 +116,19 @@ def extract_file_metadata(
     mime_type: str,
     content: bytes,
     override_captured_at: datetime | None = None,
+    fallback_captured_at: datetime | None = None,
+    fallback_latitude: float | None = None,
+    fallback_longitude: float | None = None,
+    fallback_time_source: str | None = None,
 ) -> ExtractedMetadata:
-    """Extract metadata, timestamps, GPS coordinates, and raw text from file bytes."""
+    """Extract metadata, timestamps, GPS coordinates, and raw text from file bytes.
+
+    Timestamp priority: explicit user override > EXIF/PDF metadata in the file > device-read
+    EXIF ("device_exif") > filename date when it disagrees with the gallery date > gallery
+    date ("gallery"). The winning source is recorded in
+    ``metadata["timestamp_source"]`` so the assistant never treats a guess as evidence.
+    GPS priority: EXIF > device-reported coordinates.
+    """
     sha256 = hashlib.sha256(content).hexdigest()
     meta: dict[str, Any] = {"sha256": sha256, "mime_type": mime_type}
 
@@ -131,14 +143,49 @@ def extract_file_metadata(
     else:
         result = ExtractedMetadata(source_type="document", metadata=meta)
 
+    embedded_time = result.captured_at
     if override_captured_at is not None:
         result.captured_at = (
             override_captured_at
             if override_captured_at.tzinfo is not None
             else override_captured_at.replace(tzinfo=timezone.utc)
         )
-    elif result.captured_at is None:
-        result.captured_at = _infer_timestamp_from_filename(filename)
+        source = "user_override"
+    elif embedded_time is not None:
+        source = "exif" if category == "image" else "document_metadata"
+    elif fallback_captured_at is not None:
+        device_time = (
+            fallback_captured_at
+            if fallback_captured_at.tzinfo is not None
+            else fallback_captured_at.replace(tzinfo=timezone.utc)
+        )
+        source = fallback_time_source or "device"
+        result.captured_at = device_time
+        if source == "gallery":
+            # The gallery date can be the day a file was copied or saved, not the day it was
+            # taken. If the file name carries a different calendar day, trust the file name.
+            inferred = _infer_timestamp_from_filename(filename)
+            if inferred is not None and inferred.date() != device_time.date():
+                result.captured_at = inferred
+                source = "filename"
+    else:
+        inferred = _infer_timestamp_from_filename(filename)
+        result.captured_at = inferred
+        source = "filename" if inferred is not None else "unknown"
+    result.metadata["timestamp_source"] = source
+
+    if (
+        result.latitude is None
+        and result.longitude is None
+        and fallback_latitude is not None
+        and fallback_longitude is not None
+        and -90.0 <= fallback_latitude <= 90.0
+        and -180.0 <= fallback_longitude <= 180.0
+    ):
+        result.latitude = fallback_latitude
+        result.longitude = fallback_longitude
+        result.metadata["gps_source"] = "device"
+        result.metadata["has_gps"] = True
 
     return result
 

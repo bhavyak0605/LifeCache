@@ -1,11 +1,15 @@
-"""Evidence-grounded RAG Memory Assistant with anti-hallucination guarantees and optional Ollama support."""
+"""Evidence-grounded RAG Memory Assistant with an evidence-only date path and optional, output-checked Ollama support."""
 
 import logging
+import re
+
 import httpx
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.events import serialize_event
 from app.config import get_settings
+from app.intelligence.date_parser import parse_date_windows
+from app.intelligence.evidence_timeline import answer_date_question
 from app.intelligence.retrieval import RankedMemoryHit, hybrid_search_memories
 from app.models.event import Event, EventMemory
 from app.schemas.assistant import AssistantAskResponse, CitationItem
@@ -57,19 +61,34 @@ def _try_ollama_answer(question: str, evidence_context: str) -> str | None:
     return None
 
 
+def _llm_answer_is_grounded(answer: str, evidence_context: str, evidence_count: int) -> bool:
+    """Reject LLM text that cites missing evidence or introduces years/times not in the evidence."""
+    cited = [int(n) for n in re.findall(r"\[M(\d+)\]", answer)]
+    if not cited or any(n < 1 or n > evidence_count for n in cited):
+        return False
+    evidence_lower = evidence_context.lower()
+    for year in re.findall(r"\b20\d{2}\b", answer):
+        if year not in evidence_lower:
+            return False
+    for clock in re.findall(r"\b\d{1,2}:\d{2}\b", answer):
+        if clock not in evidence_lower and clock.lstrip("0") not in evidence_lower:
+            return False
+    return True
+
+
 def _synthesize_deterministic_answer(
     question: str,
     hits: list[RankedMemoryHit],
     related_events: list[Event],
 ) -> tuple[str, list[str], list[str]]:
-    """Deterministic, zero-hallucination answer built directly from retrieved memory records."""
+    """Deterministic answer built directly from retrieved memory records (no invented content)."""
     confirmed_facts: list[str] = []
     inferences: list[str] = []
 
     for idx, hit in enumerate(hits, start=1):
         mem = hit.memory
         dt = (mem.captured_at or mem.created_at)
-        date_str = dt.strftime("%b %d, %Y %H:%M UTC") if dt else "unknown timestamp"
+        date_str = dt.strftime("%b %d, %Y %H:%M") if dt else "unknown timestamp"
         excerpt = (mem.content or mem.extracted_text or mem.image_description or mem.file_name).strip()
         excerpt_short = " ".join(excerpt.split())[:180]
         confirmed_facts.append(
@@ -103,6 +122,13 @@ def answer_question(
 ) -> AssistantAskResponse:
     """Run hybrid retrieval + evidence verification + grounded answer generation."""
     settings = get_settings()
+
+    # Questions that name explicit dates are answered deterministically from stored
+    # capture times: no semantic guessing and no LLM, so nothing can be invented.
+    date_windows = parse_date_windows(question)
+    if date_windows:
+        return answer_date_question(db=db, user_id=user_id, question=question, windows=date_windows)
+
     intent, hits = hybrid_search_memories(
         db=db,
         user_id=user_id,
@@ -191,9 +217,11 @@ def answer_question(
     final_answer = det_answer
     if use_llm:
         llm_answer = _try_ollama_answer(question, "\n".join(evidence_lines))
-        if llm_answer:
+        if llm_answer and _llm_answer_is_grounded(llm_answer, "\n".join(evidence_lines), len(evidence_lines)):
             final_answer = llm_answer
             generation_mode = "ollama"
+        elif llm_answer:
+            logger.warning("Discarded ungrounded LLM answer; using deterministic grounded answer.")
 
     return AssistantAskResponse(
         question=question,

@@ -121,6 +121,7 @@ class IngestionService:
         device_captured_at: datetime | None = None,
         device_latitude: float | None = None,
         device_longitude: float | None = None,
+        device_time_source: str | None = None,
     ) -> MemoryUploadItemResult:
         """Validate, store, extract metadata, and run AI processing for one uploaded file.
 
@@ -190,12 +191,20 @@ class IngestionService:
             fallback_captured_at=device_captured_at,
             fallback_latitude=device_latitude,
             fallback_longitude=device_longitude,
+            fallback_time_source=device_time_source,
             extra_meta={"asset_id": asset_id} if asset_id else None,
         )
         if result.status == "completed":
             index[f"sha:{sha256}"] = memory_id
             if asset_id:
                 index[f"asset:{asset_id}"] = memory_id
+        elif asset_id:
+            # A failed gallery upload must not leave a broken row behind: the phone shows the
+            # error and retries, and repeated retries would otherwise pile up junk memories.
+            try:
+                self.delete_memory(db=db, memory=memory)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not remove failed gallery upload %s", memory_id)
         return result
 
     def ingest_note(
@@ -298,6 +307,7 @@ class IngestionService:
         fallback_captured_at: datetime | None = None,
         fallback_latitude: float | None = None,
         fallback_longitude: float | None = None,
+        fallback_time_source: str | None = None,
         extra_meta: dict | None = None,
         timestamp_source_hint: str | None = None,
     ) -> MemoryUploadItemResult:
@@ -311,6 +321,7 @@ class IngestionService:
                 fallback_captured_at=fallback_captured_at,
                 fallback_latitude=fallback_latitude,
                 fallback_longitude=fallback_longitude,
+                fallback_time_source=fallback_time_source,
             )
             memory.source_type = extracted.source_type
             if extracted.captured_at is not None:
