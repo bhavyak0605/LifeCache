@@ -43,6 +43,7 @@ dependencies:
   uuid: ^4.5.1
   photo_manager: ^3.6.0
   permission_handler: ^11.3.1
+  exif: ^3.3.0
 
 dev_dependencies:
   flutter_test:

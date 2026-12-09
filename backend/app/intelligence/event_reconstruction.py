@@ -1,16 +1,21 @@
 """Weighted multi-signal Event Reconstruction Engine with DBSCAN clustering and cohesion guards."""
 
+import calendar
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
-from typing import Any
+from typing import Any, Callable
 
-import numpy as np
-from sklearn.cluster import DBSCAN
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import Settings, get_settings
+from app.intelligence.evidence_timeline import (
+    MIN_EVENT_ITEMS,
+    MIN_EVENT_SPAN_MINUTES,
+    entity_in_item_text,
+    summarize_items,
+)
 from app.intelligence.similarity import (
     cosine_similarity,
     entity_overlap_score,
@@ -21,6 +26,13 @@ from app.models.event import Event, EventMemory
 from app.models.memory import Memory
 
 logger = logging.getLogger("lifecache.events")
+
+# Two memories are only compared when they were captured within this many hours of each other.
+# Real events are local in time, and this keeps reconstruction fast for large galleries.
+MAX_PAIR_GAP_HOURS = 8.0
+# A quiet stretch longer than this ends an event, so a chain of loosely related items can never
+# stretch one "event" across a whole day or more.
+SPLIT_GAP_HOURS = 4.0
 
 
 @dataclass
@@ -152,59 +164,159 @@ def _confidence_label(score: float) -> str:
     return "low"
 
 
-def _derive_event_title(memories: list[Memory]) -> str:
-    """Choose a grounded event title strictly from extracted event names, orgs, locations, or filenames."""
-    event_names: Counter[str] = Counter()
-    orgs: Counter[str] = Counter()
-    locations: Counter[str] = Counter()
-    keywords: Counter[str] = Counter()
+def _effective_time(memory: Memory) -> datetime | None:
+    return _ensure_utc(memory.captured_at or memory.created_at)
 
+
+def _has_reliable_time(memory: Memory) -> bool:
+    """False when the only known time is the upload time (never treat that as a real date)."""
+    return (memory.metadata_json or {}).get("timestamp_source") != "upload_time"
+
+
+def meets_event_rules(memories: list[Memory]) -> bool:
+    """An event needs enough evidence: several items spread over a real stretch of time."""
+    if len(memories) < MIN_EVENT_ITEMS:
+        return False
+    times = [t for t in (_effective_time(m) for m in memories) if t is not None]
+    if len(times) < 2:
+        return False
+    return (max(times) - min(times)) >= timedelta(minutes=MIN_EVENT_SPAN_MINUTES)
+
+
+def cluster_by_time_window(
+    candidates: list[Memory],
+    pair_fn: Callable[[Memory, Memory], PairwiseSignal],
+    max_gap_hours: float = MAX_PAIR_GAP_HOURS,
+) -> tuple[list[list[int]], dict[tuple[int, int], PairwiseSignal]]:
+    """Group memories that link to each other (connected components, same result as
+    DBSCAN with min_samples=1) while only comparing pairs captured close in time.
+
+    ``candidates`` must be sorted by capture time. Returns (clusters of indices, pair cache).
+    """
+    n = len(candidates)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    times = [_effective_time(m) for m in candidates]
+    max_gap = timedelta(hours=max_gap_hours)
+    pair_cache: dict[tuple[int, int], PairwiseSignal] = {}
+    for i in range(n):
+        j = i + 1
+        while j < n and (times[j] - times[i]) <= max_gap:
+            signal = pair_fn(candidates[i], candidates[j])
+            pair_cache[(i, j)] = signal
+            if signal.can_link:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+            j += 1
+
+    groups: dict[int, list[int]] = {}
+    for idx in range(n):
+        groups.setdefault(find(idx), []).append(idx)
+    return list(groups.values()), pair_cache
+
+
+def split_on_gaps(memories: list[Memory], gap_hours: float = SPLIT_GAP_HOURS) -> list[list[Memory]]:
+    """Split a time-sorted group wherever two consecutive items are more than gap_hours apart."""
+    ordered = sorted(memories, key=lambda m: _effective_time(m))
+    parts: list[list[Memory]] = []
+    current: list[Memory] = []
+    for m in ordered:
+        if current and (_effective_time(m) - _effective_time(current[-1])) > timedelta(hours=gap_hours):
+            parts.append(current)
+            current = []
+        current.append(m)
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _count_per_memory(memories: list[Memory], key: str) -> Counter[str]:
+    """How many different memories really mention each entity (one vote per memory).
+
+    An entity only counts for a memory when it appears in that memory's own text (OCR or note
+    text). Entities that came from guesses, such as file names or keyword lists, never count."""
+    counts: Counter[str] = Counter()
     for m in memories:
         entities = (m.metadata_json or {}).get("entities") or {}
-        for item in entities.get("event_names") or []:
-            event_names[item] += 1
-        for item in entities.get("organizations") or []:
-            orgs[item] += 1
-        for item in entities.get("locations") or []:
-            locations[item] += 1
-        for item in entities.get("keywords") or []:
-            if len(item) >= 4:
-                keywords[item] += 1
+        seen = {str(v).strip() for v in (entities.get(key) or []) if str(v).strip()}
+        for value in seen:
+            if entity_in_item_text(value, m):
+                counts[value] += 1
+    return counts
 
-    if event_names:
-        return event_names.most_common(1)[0][0]
-    if orgs and locations:
-        return f"{orgs.most_common(1)[0][0]} — {locations.most_common(1)[0][0]}"
-    if orgs:
-        return f"{orgs.most_common(1)[0][0]} Activity"
-    if locations:
-        return f"Visit to {locations.most_common(1)[0][0]}"
-    if keywords:
-        top_words = [w.capitalize() for w, _ in keywords.most_common(2)]
-        return " ".join(top_words) + " Memory"
 
-    # Fallback to clean filename stem of earliest memory
-    first_name = memories[0].file_name.rsplit(".", 1)[0].replace("_", " ").replace("-", " ").strip()
-    return first_name.title() if first_name else "Personal Memory"
+def _shared_name(memories: list[Memory], key: str, min_items: int = 2) -> str | None:
+    """An entity is only trusted when at least ``min_items`` different memories mention it."""
+    counts = _count_per_memory(memories, key)
+    if not counts:
+        return None
+    name, n = counts.most_common(1)[0]
+    return name if n >= min_items else None
+
+
+def _part_of_day(hour: int) -> str:
+    if 5 <= hour < 12:
+        return "Morning"
+    if 12 <= hour < 17:
+        return "Afternoon"
+    if 17 <= hour < 21:
+        return "Evening"
+    return "Night"
+
+
+def _derive_event_title(
+    memories: list[Memory],
+    start_time: datetime | None,
+    end_time: datetime | None,
+    location: str | None,
+) -> tuple[str, str]:
+    """Return (title, how_it_was_chosen). Titles only use facts found in the items:
+    an event name that at least two different items mention, otherwise the date and place."""
+    shared_event = _shared_name(memories, "event_names")
+    if shared_event:
+        return shared_event, f"Event name '{shared_event}' appears in at least 2 of the items."
+
+    if start_time is None:
+        return "Undated memories", "No capture time was available."
+    start = start_time
+    end = end_time or start_time
+    if (start.year, start.month, start.day) == (end.year, end.month, end.day):
+        base = (
+            f"{_part_of_day(start.hour)} of {start.strftime('%a')} {start.day} "
+            f"{calendar.month_abbr[start.month]} {start.year}"
+        )
+    else:
+        base = (
+            f"{start.day} {calendar.month_abbr[start.month]} \u2013 "
+            f"{end.day} {calendar.month_abbr[end.month]} {end.year}"
+        )
+    if location:
+        base += f" \u00b7 {location}"
+    return base, "No event name was found in the items, so the title is their date and place."
 
 
 def _derive_event_location(memories: list[Memory]) -> str | None:
-    locations: Counter[str] = Counter()
-    gps_points: list[tuple[float, float]] = []
-    for m in memories:
-        entities = (m.metadata_json or {}).get("entities") or {}
-        for loc in entities.get("locations") or []:
-            locations[loc] += 1
-        if m.latitude is not None and m.longitude is not None:
-            gps_points.append((m.latitude, m.longitude))
+    """A place name from photo GPS (preferred) or a place that at least two items mention."""
+    gps = [(m.latitude, m.longitude) for m in memories if m.latitude is not None and m.longitude is not None]
+    if gps:
+        lat = sorted(g[0] for g in gps)[len(gps) // 2]
+        lon = sorted(g[1] for g in gps)[len(gps) // 2]
+        try:
+            from app.intelligence.places import place_name
 
-    if locations:
-        return locations.most_common(1)[0][0]
-    if gps_points:
-        avg_lat = sum(p[0] for p in gps_points) / len(gps_points)
-        avg_lon = sum(p[1] for p in gps_points) / len(gps_points)
-        return f"GPS ({avg_lat:.4f}, {avg_lon:.4f})"
-    return None
+            name = place_name(lat, lon, allow_online=True)
+        except Exception:  # noqa: BLE001
+            name = None
+        if name:
+            return name
+    return _shared_name(memories, "locations")
 
 
 def _build_event_summary_and_evidence(
@@ -213,50 +325,24 @@ def _build_event_summary_and_evidence(
     start_time: datetime | None,
     end_time: datetime | None,
     location: str | None,
+    title_note: str = "",
 ) -> tuple[str, float, list[dict[str, Any]]]:
-    """Generate a factual summary, heuristic confidence, and explanation items."""
-    type_counts = Counter(m.source_type for m in memories)
-    parts_desc = ", ".join(f"{count} {stype}{'s' if count > 1 else ''}" for stype, count in type_counts.items())
-
-    people: list[str] = []
-    orgs: list[str] = []
-    seen_p: set[str] = set()
-    seen_o: set[str] = set()
-    for m in memories:
-        entities = (m.metadata_json or {}).get("entities") or {}
-        for p in entities.get("people") or []:
-            if p.lower() not in seen_p:
-                seen_p.add(p.lower())
-                people.append(p)
-        for o in entities.get("organizations") or []:
-            if o.lower() not in seen_o:
-                seen_o.add(o.lower())
-                orgs.append(o)
-
-    summary_bits = [f"Reconstructed from {len(memories)} memory item{'s' if len(memories) > 1 else ''} ({parts_desc})."]
-    if start_time is not None:
-        date_str = start_time.strftime("%b %d, %Y")
-        summary_bits.append(f"Timeframe: {date_str}.")
-    if location:
-        summary_bits.append(f"Location: {location}.")
-    if orgs:
-        summary_bits.append(f"Organizations: {', '.join(orgs[:4])}.")
-    if people:
-        summary_bits.append(f"People mentioned: {', '.join(people[:4])}.")
-
-    summary = " ".join(summary_bits)
+    """Factual summary (only data found in the items), heuristic confidence, explanation items."""
+    try:
+        summary = summarize_items(memories)
+    except Exception:  # noqa: BLE001
+        logger.exception("Falling back to a basic event summary.")
+        type_counts = Counter(m.source_type for m in memories)
+        summary = "Contains " + ", ".join(f"{n} {t}(s)" for t, n in type_counts.items()) + "."
 
     evidence: list[dict[str, Any]] = []
-    if len(memories) == 1:
-        confidence = 0.45
-        evidence.append({
-            "signal": "standalone_memory",
-            "detail": f"Single {memories[0].source_type} memory ('{memories[0].file_name}') with no strongly linked companions.",
-            "score": 0.45,
-        })
-        return summary, confidence, evidence
+    if title_note:
+        evidence.append({"signal": "title_source", "detail": title_note, "score": 1.0})
 
     linked_signals = [s for s in signals if s.can_link] or signals
+    if not linked_signals:
+        return summary, 0.3, evidence
+
     avg_weighted = sum(s.weighted_score for s in linked_signals) / len(linked_signals)
     avg_temporal = sum(s.temporal_score for s in linked_signals) / len(linked_signals)
     avg_semantic = sum(s.semantic_score for s in linked_signals) / len(linked_signals)
@@ -282,6 +368,8 @@ def _build_event_summary_and_evidence(
         for ent in s.shared_entities:
             if ent not in shared_all:
                 shared_all.append(ent)
+    # Only list shared entities that are provably written in at least 2 of the items.
+    shared_all = [e for e in shared_all if sum(1 for m in memories if entity_in_item_text(e, m)) >= 2]
     if shared_all:
         evidence.append({
             "signal": "shared_entities",
@@ -293,17 +381,15 @@ def _build_event_summary_and_evidence(
         max_dist = max(s.distance_km or 0.0 for s in geo_signals)
         evidence.append({
             "signal": "geographical_proximity",
-            "detail": f"EXIF GPS coordinates fall within {max_dist:.2f} km.",
+            "detail": f"GPS coordinates fall within {max_dist:.2f} km.",
             "score": round(avg_geo, 3),
         })
-
-    if not evidence:
+    if len(evidence) <= 1:
         evidence.append({
             "signal": "combined_similarity",
             "detail": "Grouped using combined multi-signal scoring.",
             "score": confidence,
         })
-
     return summary, confidence, evidence
 
 
@@ -342,10 +428,15 @@ def reconstruct_events_for_user(
     memories = (
         db.query(Memory)
         .filter(Memory.user_id == user_id, Memory.processing_status == "completed")
-        .order_by(Memory.captured_at.asc(), Memory.created_at.asc())
         .all()
     )
-    candidates = [m for m in memories if m.id not in locked_memory_ids]
+    # Items whose only known time is the upload time have no real date, so they never form events.
+    candidates = [
+        m
+        for m in memories
+        if m.id not in locked_memory_ids and _has_reliable_time(m) and _effective_time(m) is not None
+    ]
+    candidates.sort(key=lambda m: _effective_time(m))
 
     if not candidates:
         existing = (
@@ -357,55 +448,39 @@ def reconstruct_events_for_user(
         )
         return existing, 0
 
-    n = len(candidates)
-    dist_matrix = np.ones((n, n), dtype=float)
-    np.fill_diagonal(dist_matrix, 0.0)
-    pair_cache: dict[tuple[int, int], PairwiseSignal] = {}
+    clusters, pair_cache = cluster_by_time_window(
+        candidates,
+        lambda a, b: compute_pairwise_signals(a, b, settings=settings, link_threshold=link_threshold),
+    )
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            sig = compute_pairwise_signals(
-                candidates[i],
-                candidates[j],
-                settings=settings,
-                link_threshold=link_threshold,
-            )
-            pair_cache[(i, j)] = sig
-            if sig.can_link:
-                dist = max(0.0, 1.0 - sig.weighted_score)
-                dist_matrix[i, j] = dist
-                dist_matrix[j, i] = dist
+    index_of = {m.id: i for i, m in enumerate(candidates)}
+    groups: list[list[int]] = []
+    for cluster_indices in clusters:
+        for part in split_on_gaps([candidates[i] for i in cluster_indices]):
+            groups.append([index_of[m.id] for m in part])
 
-    eps = max(0.05, 1.0 - link_threshold)
-    clustering = DBSCAN(eps=eps, min_samples=1, metric="precomputed")
-    labels = clustering.fit_predict(dist_matrix)
-
-    clusters: dict[int, list[int]] = {}
-    for idx, label in enumerate(labels):
-        clusters.setdefault(int(label), []).append(idx)
-
-    for cluster_indices in clusters.values():
+    for cluster_indices in groups:
         cluster_memories = [candidates[i] for i in cluster_indices]
-        cluster_memories.sort(key=lambda m: _ensure_utc(m.captured_at or m.created_at) or datetime.min.replace(tzinfo=timezone.utc))
+        # Not enough evidence for an event (for example a single photo, or a burst of items
+        # captured within a few minutes): leave these as ordinary memories on the timeline.
+        if not meets_event_rules(cluster_memories):
+            continue
 
         cluster_signals: list[PairwiseSignal] = []
         for a_pos in range(len(cluster_indices)):
             for b_pos in range(a_pos + 1, len(cluster_indices)):
-                i, j = sorted((cluster_indices[a_pos], cluster_indices[b_pos]))
-                cluster_signals.append(pair_cache[(i, j)])
+                sig = pair_cache.get((cluster_indices[a_pos], cluster_indices[b_pos]))
+                if sig is not None:
+                    cluster_signals.append(sig)
 
-        times = [
-            _ensure_utc(m.captured_at or m.created_at)
-            for m in cluster_memories
-            if (m.captured_at or m.created_at) is not None
-        ]
-        start_time = min(times) if times else None
-        end_time = max(times) if times else None
+        times = [_effective_time(m) for m in cluster_memories]
+        start_time = min(times)
+        end_time = max(times)
 
-        title = _derive_event_title(cluster_memories)
         location = _derive_event_location(cluster_memories)
+        title, title_note = _derive_event_title(cluster_memories, start_time, end_time, location)
         summary, confidence, evidence = _build_event_summary_and_evidence(
-            cluster_memories, cluster_signals, start_time, end_time, location
+            cluster_memories, cluster_signals, start_time, end_time, location, title_note
         )
 
         event = Event(
@@ -424,21 +499,16 @@ def reconstruct_events_for_user(
         db.flush()
 
         for idx in cluster_indices:
-            mem = candidates[idx]
-            if len(cluster_indices) == 1:
-                rel = 1.0
-            else:
-                peer_scores = [
-                    pair_cache[tuple(sorted((idx, other)))].weighted_score
-                    for other in cluster_indices
-                    if other != idx
-                ]
-                rel = round(max(peer_scores) if peer_scores else confidence, 3)
-
+            peer_scores = [
+                pair_cache[key].weighted_score
+                for other in cluster_indices
+                if other != idx and (key := (min(idx, other), max(idx, other))) in pair_cache
+            ]
+            rel = round(max(peer_scores), 3) if peer_scores else confidence
             db.add(
                 EventMemory(
                     event_id=event.id,
-                    memory_id=mem.id,
+                    memory_id=candidates[idx].id,
                     relevance_score=min(1.0, max(0.1, rel)),
                 )
             )

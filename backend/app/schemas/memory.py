@@ -24,6 +24,7 @@ class MemoryResponse(BaseModel):
     captured_at: datetime | None = None
     latitude: float | None = None
     longitude: float | None = None
+    location_name: str | None = None  # e.g. "Pune, Maharashtra"; None when unknown
     has_text_embedding: bool = False
     has_image_embedding: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)

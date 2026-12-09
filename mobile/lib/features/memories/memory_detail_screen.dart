@@ -17,6 +17,22 @@ class MemoryDetailScreen extends ConsumerStatefulWidget {
 
 class _MemoryDetailScreenState extends ConsumerState<MemoryDetailScreen> {
   bool _busy = false;
+  String? _resolvedPlace;
+  bool _placeRequested = false;
+  bool _placeDone = false;
+
+  /// The list endpoint only returns place names that are already known. This asks the server
+  /// for this one memory, which may look the name up (for example online) the first time.
+  Future<void> _resolvePlace() async {
+    try {
+      final fresh = await ref.read(apiServiceProvider).fetchMemory(widget.memoryId);
+      if (mounted) setState(() => _resolvedPlace = fresh.locationName);
+    } catch (_) {
+      // Keep showing the fallback text.
+    } finally {
+      if (mounted) setState(() => _placeDone = true);
+    }
+  }
 
   Future<void> _deleteMemory(MemoryModel memory) async {
     final confirmed = await showDialog<bool>(
@@ -91,6 +107,12 @@ class _MemoryDetailScreenState extends ConsumerState<MemoryDetailScreen> {
     }
 
     final entities = (memory.metadata['entities'] as Map<String, dynamic>?) ?? const {};
+    final hasGps = memory.latitude != null && memory.longitude != null;
+    final placeName = memory.locationName ?? _resolvedPlace;
+    if (hasGps && placeName == null && !_placeRequested) {
+      _placeRequested = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _resolvePlace());
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -137,13 +159,18 @@ class _MemoryDetailScreenState extends ConsumerState<MemoryDetailScreen> {
                   _DetailRow('Type', memory.sourceType.toUpperCase()),
                   _DetailRow(
                     'Captured',
-                    DateFormat('MMM d, y • h:mm a').format(memory.effectiveDate),
+                    memory.metadata['timestamp_source'] == 'upload_time'
+                        ? 'Unknown (only the import time, ${DateFormat('MMM d, y').format(memory.effectiveDate)}, is known)'
+                        : DateFormat('MMM d, y • h:mm a').format(memory.effectiveDate),
                   ),
                   _DetailRow('Status', memory.processingStatus),
-                  if (memory.latitude != null && memory.longitude != null)
+                  if (hasGps)
                     _DetailRow(
-                      'GPS',
-                      '${memory.latitude!.toStringAsFixed(5)}, ${memory.longitude!.toStringAsFixed(5)}',
+                      'Location',
+                      placeName ??
+                          (_placeDone
+                              ? 'Place name unavailable (${memory.latitude!.toStringAsFixed(4)}, ${memory.longitude!.toStringAsFixed(4)})'
+                              : 'Looking up place name...'),
                     ),
                   _DetailRow(
                     'Embeddings',

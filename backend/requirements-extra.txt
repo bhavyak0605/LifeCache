@@ -1,0 +1,2 @@
+# Optional, enables offline place names (no internet needed):
+geonamescache>=2.0.0

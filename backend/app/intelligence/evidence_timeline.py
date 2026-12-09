@@ -73,11 +73,30 @@ def describe_item(mem: Any) -> str:
     parts.append(mem.file_name)
     lat, lon = getattr(mem, "latitude", None), getattr(mem, "longitude", None)
     if lat is not None and lon is not None:
-        parts.append(f"GPS {lat:.4f}, {lon:.4f}")
+        parts.append(_place_label(lat, lon) or f"GPS {lat:.4f}, {lon:.4f}")
     text = _clean_text(mem)
     if text:
         parts.append(f'text found: "{text}"')
     return " \u00b7 ".join(parts)
+
+
+def _squash(text: Any) -> str:
+    """Lower-case letters and digits only, so OCR text without spaces still matches."""
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+def entity_in_item_text(value: Any, mem: Any) -> bool:
+    """True only if the entity really appears in the text found inside this item.
+
+    Stored entities can come from guesses (file names, keyword lists, visual labels). Anything
+    shown to the user as "mentioned in the text" or used for an event title must be provable
+    from the item's own OCR/note text.
+    """
+    needle = _squash(value)
+    if len(needle) < 3:
+        return False
+    haystack = _squash(" ".join(str(x) for x in (getattr(mem, "extracted_text", None), getattr(mem, "content", None)) if x))
+    return needle in haystack
 
 
 def _event_links(mem: Any) -> list[Any]:
@@ -94,7 +113,42 @@ class RenderedAnswer:
     any_data: bool = False
 
 
-_GENERIC_DESCRIPTION = re.compile(r"^\s*(photograph|image|screenshot)\b[^a-z]*\(?\d+\s*x\s*\d+\)?\.?\s*$", re.I)
+_FILLER_WORDS = {
+    "photograph", "photo", "image", "screenshot", "with", "gps", "camera", "exif", "metadata",
+    "and", "taken", "using", "a", "the", "of", "from", "location", "coordinates", "at", "size",
+    "resolution", "pixels", "by", "in", "on",
+}
+
+
+def _is_generic_description(text: str) -> bool:
+    """True for placeholders like 'Photograph (1600x2133) with GPS (22.7, 83.9).' that only
+    restate file metadata and say nothing about what the picture shows."""
+    cleaned = re.sub(r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)", " ", text)
+    cleaned = re.sub(r"\(?\d+\s*x\s*\d+\)?", " ", cleaned)
+    words = re.findall(r"[a-z]+", cleaned.lower())
+    return all(w in _FILLER_WORDS for w in words)
+
+
+def _place_label(lat: float, lon: float, allow_online: bool = False) -> str | None:
+    """Place name for a coordinate, or None. Isolated so tests can replace it."""
+    try:
+        from app.intelligence.places import place_name
+
+        return place_name(lat, lon, allow_online=allow_online)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _visual_tag_sentence(items: list[Any]) -> str | None:
+    """Automatic visual tags (guesses) for the images. Isolated so tests can replace it."""
+    try:
+        from app.intelligence.visual_tags import summarize_visual_tags
+
+        return summarize_visual_tags(items)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 _ENTITY_LABELS = (
     ("people", "people"),
     ("locations", "places"),
@@ -125,7 +179,12 @@ def summarize_items(items: list[Any]) -> str:
     sentence = f"{_count_phrase(items)}"
     if times:
         first, last = times[0], times[-1]
-        if first.strftime("%H:%M") == last.strftime("%H:%M"):
+        if first.date() != last.date():
+            sentence += (
+                f" captured between {first.day} {calendar.month_abbr[first.month]} {first.strftime('%H:%M')}"
+                f" and {last.day} {calendar.month_abbr[last.month]} {last.strftime('%H:%M')}"
+            )
+        elif first.strftime("%H:%M") == last.strftime("%H:%M"):
             sentence += f" captured at {first.strftime('%H:%M')}"
         else:
             sentence += f" captured between {first.strftime('%H:%M')} and {last.strftime('%H:%M')}"
@@ -150,7 +209,7 @@ def summarize_items(items: list[Any]) -> str:
         for key, label in _ENTITY_LABELS:
             for value in ents.get(key) or []:
                 v = " ".join(str(value).split())
-                if v:
+                if v and entity_in_item_text(v, m):
                     bucket = tally.setdefault(label, {})
                     bucket[v] = bucket.get(v, 0) + 1
     mention_parts = []
@@ -166,21 +225,43 @@ def summarize_items(items: list[Any]) -> str:
     descs = []
     for m in items:
         d = " ".join(str(getattr(m, "image_description", None) or "").split())
-        if d and not _GENERIC_DESCRIPTION.match(d) and d not in descs:
+        if d and not _is_generic_description(d) and d not in descs:
             descs.append(d)
     if descs:
         details.append("Descriptions: " + "; ".join(descs[:2]) + ".")
 
-    # location coverage
+    # what the pictures look like (automatic guesses, clearly labelled)
+    visual = _visual_tag_sentence(items)
+    if visual:
+        details.append(visual)
+
+    # location coverage, with place names instead of raw coordinates
     gps = [(m.latitude, m.longitude) for m in items if getattr(m, "latitude", None) is not None and getattr(m, "longitude", None) is not None]
     if gps:
-        lat = sorted(g[0] for g in gps)[len(gps) // 2]
-        lon = sorted(g[1] for g in gps)[len(gps) // 2]
-        details.append(f"Location was recorded for {len(gps)} of {len(items)} item(s), around {lat:.2f}, {lon:.2f}.")
+        names: list[str] = []
+        looked_up = 0
+        for lat, lon in gps:
+            if looked_up >= 4:  # keep the answer fast: at most 4 online lookups per summary
+                break
+            name = _place_label(lat, lon, allow_online=True)
+            looked_up += 1
+            if name and name not in names:
+                names.append(name)
+        if names:
+            details.append(
+                f"Location was recorded for {len(gps)} of {len(items)} item(s): {'; '.join(names[:4])}."
+            )
+        else:
+            lat = sorted(g[0] for g in gps)[len(gps) // 2]
+            lon = sorted(g[1] for g in gps)[len(gps) // 2]
+            details.append(
+                f"Location was recorded for {len(gps)} of {len(items)} item(s), around {lat:.2f}, {lon:.2f} "
+                "(place name unavailable)."
+            )
     else:
         details.append("No location data was recorded for these items.")
 
-    if not snippets and not tally and not descs:
+    if not snippets and not tally and not descs and not visual:
         details.append("No readable text was found in them, so nothing more can be said about what they show.")
 
     return sentence + " " + " ".join(details)

@@ -38,9 +38,26 @@ class LifeCacheApiService {
   Future<int> fetchMemoryCount() async {
     final response = await _client.dio.get<Map<String, dynamic>>(
       ApiConstants.memories,
-      queryParameters: {'limit': 1},
+      queryParameters: {'limit': 1, 'processing_status': 'completed'},
     );
     return (response.data?['total'] as num?)?.toInt() ?? 0;
+  }
+
+  /// Removes photos/screenshots that were imported without a real capture date (they only had
+  /// the import time), so they can be re-imported with their true date.
+  Future<int> deleteUndatedPhotos() async {
+    final response = await _client.dio.delete<Map<String, dynamic>>(
+      '${ApiConstants.memories}/undated-photos',
+    );
+    return (response.data?['deleted_memories'] as num?)?.toInt() ?? 0;
+  }
+
+  /// Removes memories whose processing failed (they hold no usable data).
+  Future<int> deleteFailedMemories() async {
+    final response = await _client.dio.delete<Map<String, dynamic>>(
+      '${ApiConstants.memories}/failed',
+    );
+    return (response.data?['deleted_memories'] as num?)?.toInt() ?? 0;
   }
 
   /// Asks the server which of these gallery asset ids it really has stored right now.
@@ -62,6 +79,7 @@ class LifeCacheApiService {
     required String fileName,
     required String assetId,
     required DateTime takenAt,
+    required String timeSource, // 'device_exif' (read from the photo) or 'gallery'
     double? latitude,
     double? longitude,
   }) async {
@@ -70,6 +88,7 @@ class LifeCacheApiService {
       'asset_id': assetId,
       // Local wall-clock time without an offset, matching how EXIF times are stored.
       'device_captured_at': takenAt.toLocal().toIso8601String(),
+      'device_time_source': timeSource,
       if (latitude != null) 'device_latitude': latitude.toString(),
       if (longitude != null) 'device_longitude': longitude.toString(),
     });

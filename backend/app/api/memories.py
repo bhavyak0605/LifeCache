@@ -122,6 +122,26 @@ def delete_failed_memories(
     return {"status": "deleted_failed", "deleted_memories": len(failed)}
 
 
+@router.delete("/undated-photos", status_code=status.HTTP_200_OK)
+def delete_undated_photos(
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Remove photos/screenshots whose only known date is the import time. They can then be
+    re-imported from the gallery with their real date. Documents, audio and notes are kept."""
+    rows = (
+        db.query(Memory)
+        .options(joinedload(Memory.event_links))
+        .filter(Memory.user_id == user_id, Memory.source_type.in_(["photo", "screenshot"]))
+        .all()
+    )
+    targets = [m for m in rows if (m.metadata_json or {}).get("timestamp_source") == "upload_time"]
+    service = IngestionService()
+    for memory in targets:
+        service.delete_memory(db=db, memory=memory)
+    return {"status": "deleted_undated_photos", "deleted_memories": len(targets)}
+
+
 @router.post("/note", response_model=MemoryResponse, status_code=status.HTTP_201_CREATED)
 def create_note_memory(
     payload: NoteCreateRequest,
@@ -189,7 +209,7 @@ def get_memory(
     )
     if memory is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
-    return serialize_memory(memory)
+    return serialize_memory(memory, resolve_online=True)
 
 
 @router.get("/{memory_id}/file")

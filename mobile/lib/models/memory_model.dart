@@ -33,6 +33,7 @@ class MemoryModel {
     this.capturedAt,
     this.latitude,
     this.longitude,
+    this.locationName,
     required this.hasTextEmbedding,
     required this.hasImageEmbedding,
     required this.metadata,
@@ -56,6 +57,9 @@ class MemoryModel {
   final DateTime? capturedAt;
   final double? latitude;
   final double? longitude;
+
+  /// Human place name such as "Pune, Maharashtra" (null when unknown).
+  final String? locationName;
   final bool hasTextEmbedding;
   final bool hasImageEmbedding;
   final Map<String, dynamic> metadata;
@@ -94,6 +98,7 @@ class MemoryModel {
           : null,
       latitude: (json['latitude'] as num?)?.toDouble(),
       longitude: (json['longitude'] as num?)?.toDouble(),
+      locationName: json['location_name'] as String?,
       hasTextEmbedding: json['has_text_embedding'] as bool? ?? false,
       hasImageEmbedding: json['has_image_embedding'] as bool? ?? false,
       metadata: (json['metadata'] as Map<String, dynamic>?) ?? <String, dynamic>{},

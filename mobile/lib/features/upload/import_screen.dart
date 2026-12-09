@@ -2,10 +2,13 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:image_picker/image_picker.dart';
+import 'package:photo_manager/photo_manager.dart';
 
 import '../../models/memory_model.dart';
 import '../../providers/app_providers.dart';
+import '../../providers/scan_provider.dart';
+import '../../services/gallery_scanner.dart';
+import 'gallery_picker_screen.dart';
 
 class ImportScreen extends ConsumerStatefulWidget {
   const ImportScreen({super.key});
@@ -15,7 +18,6 @@ class ImportScreen extends ConsumerStatefulWidget {
 }
 
 class _ImportScreenState extends ConsumerState<ImportScreen> {
-  final ImagePicker _imagePicker = ImagePicker();
   final TextEditingController _noteTitleCtrl = TextEditingController();
   final TextEditingController _noteContentCtrl = TextEditingController();
 
@@ -32,13 +34,87 @@ class _ImportScreenState extends ConsumerState<ImportScreen> {
   }
 
   Future<void> _pickImages() async {
-    final images = await _imagePicker.pickMultiImage();
-    if (images.isEmpty) return;
-    final payload = <({String name, Uint8List bytes})>[];
-    for (final img in images) {
-      payload.add((name: img.name, bytes: await img.readAsBytes()));
+    final picked = await Navigator.of(context).push<List<AssetEntity>>(
+      MaterialPageRoute(builder: (_) => const GalleryPickerScreen()),
+    );
+    if (picked == null || picked.isEmpty) return;
+    await _uploadAssets(picked);
+  }
+
+  /// Uploads gallery photos with their real capture date and GPS (same path as the auto scan).
+  Future<void> _uploadAssets(List<AssetEntity> assets) async {
+    setState(() {
+      _uploading = true;
+      _uploadProgress = 0.0;
+      _errorMessage = null;
+      _results = const [];
+    });
+    final scanner = GalleryScanner(ref.read(apiServiceProvider));
+    final results = <MemoryUploadResultItem>[];
+    try {
+      for (var i = 0; i < assets.length; i++) {
+        final asset = assets[i];
+        final String? name = await asset.titleAsync;
+        final error = await scanner.uploadAsset(asset);
+        results.add(MemoryUploadResultItem(
+          fileName: (name == null || name.isEmpty) ? asset.id : name,
+          status: error == null ? 'completed' : 'failed',
+          error: error,
+        ));
+        if (mounted) {
+          setState(() {
+            _uploadProgress = (i + 1) / assets.length;
+            _results = List.of(results);
+          });
+        }
+      }
+      await ref.read(memoriesProvider.notifier).refresh();
+      ref.invalidate(memoryCountProvider);
+    } catch (e) {
+      if (mounted) setState(() => _errorMessage = 'Upload failed: $e');
+    } finally {
+      if (mounted) setState(() => _uploading = false);
     }
-    await _uploadPayloads(payload);
+  }
+
+  Future<void> _repairDates() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Fix wrong dates?'),
+        content: const Text(
+          'This removes photos that were imported without their real date (they show the day '
+          'they were imported) and then scans your gallery again, which re-imports them with '
+          'the correct date. Photos that are not visible to LifeCache would need to be '
+          'imported again.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Remove and rescan')),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    setState(() => _uploading = true);
+    String message;
+    try {
+      final removed = await ref.read(apiServiceProvider).deleteUndatedPhotos();
+      await ref.read(memoriesProvider.notifier).refresh();
+      ref.invalidate(memoryCountProvider);
+      message = removed == 0
+          ? 'No photos with a wrong date were found.'
+          : 'Removed $removed photo(s). Scanning your gallery again...';
+      if (removed > 0) {
+        ref.read(scanProvider.notifier).enableAndStart();
+      }
+    } catch (e) {
+      message = 'Could not fix dates: $e';
+    } finally {
+      if (mounted) setState(() => _uploading = false);
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
   }
 
   Future<void> _pickAnySupportedFiles() async {
@@ -175,6 +251,31 @@ class _ImportScreenState extends ConsumerState<ImportScreen> {
                       style: theme.textTheme.labelSmall,
                     ),
                   ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Photos showing the wrong date?',
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Photos imported before this fix may show the day they were imported. '
+                    'This removes them and re-imports them from your gallery with the real date.',
+                    style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.tonalIcon(
+                    onPressed: _uploading ? null : _repairDates,
+                    icon: const Icon(Icons.event_repeat_outlined),
+                    label: const Text('Fix wrong dates'),
+                  ),
                 ],
               ),
             ),

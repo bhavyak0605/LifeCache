@@ -17,6 +17,7 @@ class ScanState {
     this.failed = 0,
     this.message,
     this.limitedAccess = false,
+    this.accessDetail = '',
   });
 
   final ScanPhase phase;
@@ -27,6 +28,7 @@ class ScanState {
   final int failed;
   final String? message;
   final bool limitedAccess;
+  final String accessDetail;
 
   bool get isScanning => phase == ScanPhase.scanning;
   double? get fraction => total > 0 ? (done / total).clamp(0.0, 1.0) : null;
@@ -40,6 +42,7 @@ class ScanState {
     int? failed,
     String? message,
     bool? limitedAccess,
+    String? accessDetail,
   }) {
     return ScanState(
       phase: phase ?? this.phase,
@@ -50,6 +53,7 @@ class ScanState {
       failed: failed ?? this.failed,
       message: message,
       limitedAccess: limitedAccess ?? this.limitedAccess,
+      accessDetail: accessDetail ?? this.accessDetail,
     );
   }
 }
@@ -75,8 +79,19 @@ class ScanNotifier extends StateNotifier<ScanState> {
       return false;
     }
     await GalleryScanner.setScanEnabled(true);
-    unawaited(start(daysBack: daysBack));
+    unawaited(start(daysBack: daysBack, rebuildEvents: true));
     return true;
+  }
+
+  /// Removes failed leftovers on the server, then scans again.
+  Future<void> retryFailed() async {
+    try {
+      await _ref.read(apiServiceProvider).deleteFailedMemories();
+    } catch (_) {
+      // Older server without this endpoint: the scan below still works.
+    }
+    _ref.invalidate(memoryCountProvider);
+    await enableAndStart();
   }
 
   /// Called when Home opens: continues scanning new photos if the user already allowed it.
@@ -88,7 +103,7 @@ class ScanNotifier extends StateNotifier<ScanState> {
 
   void cancel() => _cancel = true;
 
-  Future<void> start({int? daysBack}) async {
+  Future<void> start({int? daysBack, bool rebuildEvents = false}) async {
     if (_running) return;
     _running = true;
     _cancel = false;
@@ -101,6 +116,15 @@ class ScanNotifier extends StateNotifier<ScanState> {
       } catch (_) {
         if (mounted) state = const ScanState(phase: ScanPhase.offline);
         return;
+      }
+
+      // Failed items hold no usable data (they are only leftovers of earlier errors), so remove
+      // them first. The scan below re-uploads whatever is still in the gallery.
+      try {
+        await api.deleteFailedMemories();
+        _ref.invalidate(memoryCountProvider);
+      } catch (_) {
+        // Older server without this endpoint: nothing to clean up.
       }
 
       // No dialog if access is already granted.
@@ -123,13 +147,14 @@ class ScanNotifier extends StateNotifier<ScanState> {
             failed: p.failed,
             message: p.lastError,
             limitedAccess: p.limitedAccess,
+            accessDetail: p.accessDetail,
           );
         },
         onBatchUploaded: (_) => _ref.invalidate(memoryCountProvider),
       );
 
       // Group everything that was added into events once, at the end.
-      if (result.uploaded > 0) {
+      if (result.uploaded > 0 || (rebuildEvents && result.total > 0)) {
         try {
           await _ref.read(eventsProvider.notifier).reconstruct();
         } catch (_) {
@@ -148,6 +173,7 @@ class ScanNotifier extends StateNotifier<ScanState> {
           failed: result.failed,
           message: result.lastError,
           limitedAccess: result.limitedAccess,
+          accessDetail: result.accessDetail,
         );
       }
     } catch (e) {

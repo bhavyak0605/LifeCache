@@ -5,6 +5,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../../providers/app_providers.dart';
 import '../../providers/scan_provider.dart';
+import '../../services/gallery_scanner.dart';
 import '../../widgets/event_card.dart';
 import '../../widgets/memory_card.dart';
 
@@ -489,15 +490,17 @@ class _ScanCard extends ConsumerWidget {
       case ScanPhase.done:
       case ScanPhase.cancelled:
         title = scan.phase == ScanPhase.done ? 'Gallery scan finished' : 'Gallery scan stopped';
-        body = 'Looked at ${scan.done} photo(s): ${scan.uploaded} new, ${scan.skipped} already in LifeCache'
+        body = 'Android access: ${scan.limitedAccess ? 'selected photos only' : 'full gallery'}. '
+            'LifeCache can see ${scan.total} photo(s) on this phone.\n'
+            '${scan.uploaded} new, ${scan.skipped} already in LifeCache'
             '${scan.failed > 0 ? ', ${scan.failed} failed' : ''}.'
             '${scan.failed > 0 && scan.message != null ? '\nReason: ${scan.message}' : ''}'
-            '${scan.limitedAccess ? '\nAndroid only shared the photos you selected, not your whole gallery. Open settings and choose "Allow all" to include everything.' : ''}';
+            '${scan.limitedAccess ? '\nAndroid only shared the photos you selected, not your whole gallery. Open settings and choose "Allow all" to include everything.\n(${scan.accessDetail})' : ''}';
         action = Wrap(
           spacing: 8,
           children: [
             TextButton(
-              onPressed: () => notifier.enableAndStart(),
+              onPressed: () => scan.failed > 0 ? notifier.retryFailed() : notifier.enableAndStart(),
               child: Text(scan.failed > 0 ? 'Retry failed' : 'Scan again'),
             ),
             if (scan.limitedAccess)
@@ -572,9 +575,29 @@ class _ScanCard extends ConsumerWidget {
               const SizedBox(height: 10),
               action,
             ],
+            if (scan.phase != ScanPhase.scanning)
+              TextButton.icon(
+                onPressed: () => _showLibraryReport(context),
+                icon: const Icon(Icons.info_outline, size: 18),
+                label: const Text('What can LifeCache see?'),
+              ),
           ],
         ),
       ),
     );
   }
+}
+
+
+Future<void> _showLibraryReport(BuildContext context) async {
+  final report = await GalleryScanner.inspectLibrary();
+  if (!context.mounted) return;
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('What LifeCache can see'),
+      content: SingleChildScrollView(child: Text(report)),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))],
+    ),
+  );
 }

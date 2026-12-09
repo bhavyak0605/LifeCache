@@ -62,9 +62,21 @@ def known_asset_ids(db: Session, user_id: str, asset_ids: list[str]) -> list[str
     return [a for a in asset_ids if f"asset:{a}" in index]
 
 
-def serialize_memory(memory: Memory) -> MemoryResponse:
-    """Convert a Memory ORM object into an API-safe MemoryResponse."""
+def serialize_memory(memory: Memory, resolve_online: bool = False) -> MemoryResponse:
+    """Convert a Memory ORM object into an API-safe MemoryResponse.
+
+    ``resolve_online`` lets a single-memory view look up a place name online; list views only
+    use names that are already cached or available offline, so they stay fast.
+    """
     settings = get_settings()
+    location_name = None
+    if memory.latitude is not None and memory.longitude is not None:
+        try:
+            from app.intelligence.places import place_name
+
+            location_name = place_name(memory.latitude, memory.longitude, allow_online=resolve_online)
+        except Exception:  # noqa: BLE001
+            location_name = None
     events = []
     for link in memory.event_links or []:
         if link.event is not None:
@@ -89,6 +101,7 @@ def serialize_memory(memory: Memory) -> MemoryResponse:
         captured_at=memory.captured_at,
         latitude=memory.latitude,
         longitude=memory.longitude,
+        location_name=location_name,
         has_text_embedding=memory.text_embedding is not None,
         has_image_embedding=memory.image_embedding is not None,
         metadata=memory.metadata_json or {},
@@ -122,6 +135,7 @@ class IngestionService:
         device_latitude: float | None = None,
         device_longitude: float | None = None,
         device_time_source: str | None = None,
+        extra_metadata: dict | None = None,
     ) -> MemoryUploadItemResult:
         """Validate, store, extract metadata, and run AI processing for one uploaded file.
 
@@ -192,7 +206,7 @@ class IngestionService:
             fallback_latitude=device_latitude,
             fallback_longitude=device_longitude,
             fallback_time_source=device_time_source,
-            extra_meta={"asset_id": asset_id} if asset_id else None,
+            extra_meta={**(extra_metadata or {}), **({"asset_id": asset_id} if asset_id else {})} or None,
         )
         if result.status == "completed":
             index[f"sha:{sha256}"] = memory_id
@@ -257,7 +271,7 @@ class IngestionService:
             category="note",
             override_captured_at=memory.captured_at,
             ai_processor=ai_processor,
-            timestamp_source_hint="user_override" if payload.captured_at else "upload_time",
+            timestamp_source_hint="user_override" if payload.captured_at else "created_in_app",
         )
         db.refresh(memory)
         return memory
